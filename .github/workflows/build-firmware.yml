@@ -479,14 +479,23 @@ jobs:
           exit $rc
 
       # ------------------------------------------------------------------
-      # kmod-ovpn-backports（包名 ovpn-backports / feeds 路径 kernel/ovpn-dco）补丁
-      # 现象：main.c: MODULE_VERSION(OVPN_MODULE_VERSION) → 'OVPN_MODULE_VERSION' undeclared
-      # 原因：OpenWrt 编内核模块只执行 make -C <内核树> M=drivers/net/ovpn modules，
-      #       从不执行 ovpn-backports 自己的顶层 Makefile，宏注入因此不发生。
-      # 做法：改 feeds 里这个包的 Makefile（幂等，重复跑不会叠加）
-      #   1) NOSTDINC_FLAGS 追加 -DOVPN_MODULE_VERSION='"$(PKG_VERSION)"'（正规途径）
-      #   2) Build/Prepare 里把源码那行宏换成字符串版本号（兜底，保证一定编过）
-      # 位置要求：必须在「更新 feeds / 追加外部插件」之后、「编译固件」之前。
+      # kmod-ovpn-backports（feeds 包 kernel/ovpn-dco，PKG_NAME=ovpn-backports）补丁
+      #
+      # 报错：drivers/net/ovpn/main.c:371  MODULE_VERSION(OVPN_MODULE_VERSION)
+      #       → error: 'OVPN_MODULE_VERSION' undeclared here
+      #
+      # 根因（已核对 7.3.0.2026100801 源码）：
+      #   该宏只在 ovpn-backports 的【顶层 Makefile】里注入 —— 它读 .version 后执行
+      #     ccflags-y += -DOVPN_MODULE_VERSION="ovpn-net-next/main-7.3.0-rc2-..."
+      #   而 OpenWrt 编 kmod 用的是
+      #     make -C <内核树> M=<pkg>/drivers/net/ovpn modules
+      #   顶层 Makefile 根本不参与，ccflags-y 也就永远不会带上这个宏。
+      #   → 所以这跟 openvpn-openssl 有没有启用无关，单独选 kmod-ovpn-backports 一样失败。
+      #
+      # 修法（三重，幂等，位置必须在「更新 feeds」之后、「编译固件」之前）：
+      #   1) 往 drivers/net/ovpn/Makefile 追加 ccflags-y（kbuild 编该目录时必定读取的文件）
+      #   2) 往 main.c 同一行写入字符串版本号（最确定，直接消掉宏）
+      #   3) prepare 阶段强校验：若 1、2 都没落地就立刻失败，不再白跑三小时
       # ------------------------------------------------------------------
       - name: 打补丁 kmod-ovpn-backports（OVPN_MODULE_VERSION 未定义）
         run: |
@@ -498,18 +507,22 @@ jobs:
           try:
               s = open(p, encoding='utf-8').read()
           except FileNotFoundError:
-              sys.exit('[x] 找不到 feeds/packages/kernel/ovpn-dco/Makefile，feeds 结构变了，需人工确认')
-          if 'OVPN_FIX_APPLIED' in s:
+              sys.exit('[x] 找不到 feeds/packages/kernel/ovpn-dco/Makefile，feeds 结构变了')
+          if 'OVPN_FIX_V2' in s:
               print('[i] 已打过补丁，跳过')
               raise SystemExit(0)
+
           block = (
-              '# OVPN_FIX_APPLIED\n'
-              '# OpenWrt 用 M= 方式建模块，backports 顶层 Makefile 的版本宏注入不生效，这里补上\n'
-              'NOSTDINC_FLAGS += -DOVPN_MODULE_VERSION=\'"$(PKG_VERSION)"\'\n'
+              '# OVPN_FIX_V2 —— 只在顶层 Makefile 里注入的 OVPN_MODULE_VERSION，这里补上\n'
               'define Build/Prepare\n'
               '\t$(call Build/Prepare/Default)\n'
+              "\tprintf '\\nccflags-y += -DOVPN_MODULE_VERSION=\\\\\"%s\\\\\"\\n' '$(PKG_VERSION)' "
+              '>> $(PKG_BUILD_DIR)/drivers/net/ovpn/Makefile\n'
               "\tsed -i 's|MODULE_VERSION(OVPN_MODULE_VERSION)|MODULE_VERSION(\"$(PKG_VERSION)\")|' "
               '$(PKG_BUILD_DIR)/drivers/net/ovpn/main.c || true\n'
+              '\t@if grep -q "MODULE_VERSION(OVPN_MODULE_VERSION)" $(PKG_BUILD_DIR)/drivers/net/ovpn/main.c; then '
+              'echo "::error::main.c 里的 OVPN_MODULE_VERSION 没替换成功，源码写法变了"; exit 1; fi\n'
+              '\t@echo "[i] ovpn-dco 补丁已应用：drivers/net/ovpn/Makefile 追加 ccflags-y，main.c 版本号已硬编码"\n'
               'endef\n\n'
           )
           key = '$(eval $(call KernelPackage,ovpn-backports))'
@@ -517,10 +530,10 @@ jobs:
               sys.exit('[x] Makefile 里没找到 $(eval $(call KernelPackage,ovpn-backports))，结构变了')
           with open(p, 'w', encoding='utf-8', newline='\n') as f:
               f.write(s.replace(key, block + key, 1))
-          print('[OK] ovpn-dco 补丁已写入')
+          print('[OK] 补丁已写入 feeds/packages/kernel/ovpn-dco/Makefile')
           PY
-          echo "=== 补丁结果（应看到 NOSTDINC_FLAGS 里的 -DOVPN_MODULE_VERSION 与 Build/Prepare 里的 sed）==="
-          grep -n "OVPN_FIX_APPLIED\|OVPN_MODULE_VERSION\|define Build/Prepare" feeds/packages/kernel/ovpn-dco/Makefile
+          echo "=== 补丁结果 ==="
+          grep -n "OVPN_FIX_V2\|ccflags-y += -DOVPN_MODULE_VERSION\|MODULE_VERSION(" feeds/packages/kernel/ovpn-dco/Makefile
 
       - name: 写入版本号（含编译日期）
         if: ${{ !inputs.check_only }}
@@ -595,6 +608,19 @@ jobs:
           # PKG_GITBRANCH 置空：version.uc 的 branch 为空，状态栏前端自动过滤，不再追加 LuCI 分支后缀
           make -j"$(nproc)" PKG_GITBRANCH="" || make -j1 V=s PKG_GITBRANCH=""
 
+      - name: 编译失败时定位 ovpn-dco（把真实报错打到日志末尾）
+        if: ${{ failure() && !inputs.check_only }}
+        run: |
+          cd "$BUILD_DIR/repo"
+          echo "================ 单独重编 ovpn-dco（只取报错）================"
+          make package/feeds/packages/kernel/ovpn-dco/compile V=s > /tmp/ovpn-dco.log 2>&1 || true
+          echo "--- error 行（前 30 条）---"
+          grep -n "error:" /tmp/ovpn-dco.log | head -30 || echo "(没有 error: 行)"
+          echo "--- 日志末尾 30 行 ---"
+          tail -30 /tmp/ovpn-dco.log
+          echo "--- 补丁落地情况 ---"
+          grep -n "ccflags-y += -DOVPN_MODULE_VERSION" build_dir/target-*/linux-*/ovpn-backports-*/drivers/net/ovpn/Makefile 2>/dev/null || echo "(没找到 ccflags-y，说明 Build/Prepare 没跑或路径不同)"
+          grep -n "MODULE_VERSION" build_dir/target-*/linux-*/ovpn-backports-*/drivers/net/ovpn/main.c 2>/dev/null || true
       - name: 保存 dl + ccache 共享缓存
         if: ${{ success() && !inputs.check_only && matrix.device == needs.prepare.outputs.cache_saver }}
         uses: actions/cache/save@v4
