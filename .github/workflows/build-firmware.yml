@@ -478,6 +478,50 @@ jobs:
           echo "=== 已选中包总数: $(grep -c '^CONFIG_PACKAGE_.*=y' .config) ==="
           exit $rc
 
+      # ------------------------------------------------------------------
+      # kmod-ovpn-backports（包名 ovpn-backports / feeds 路径 kernel/ovpn-dco）补丁
+      # 现象：main.c: MODULE_VERSION(OVPN_MODULE_VERSION) → 'OVPN_MODULE_VERSION' undeclared
+      # 原因：OpenWrt 编内核模块只执行 make -C <内核树> M=drivers/net/ovpn modules，
+      #       从不执行 ovpn-backports 自己的顶层 Makefile，宏注入因此不发生。
+      # 做法：改 feeds 里这个包的 Makefile（幂等，重复跑不会叠加）
+      #   1) NOSTDINC_FLAGS 追加 -DOVPN_MODULE_VERSION='"$(PKG_VERSION)"'（正规途径）
+      #   2) Build/Prepare 里把源码那行宏换成字符串版本号（兜底，保证一定编过）
+      # 位置要求：必须在「更新 feeds / 追加外部插件」之后、「编译固件」之前。
+      # ------------------------------------------------------------------
+      - name: 打补丁 kmod-ovpn-backports（OVPN_MODULE_VERSION 未定义）
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          python3 - <<'PY'
+          import sys
+          p = 'feeds/packages/kernel/ovpn-dco/Makefile'
+          try:
+              s = open(p, encoding='utf-8').read()
+          except FileNotFoundError:
+              sys.exit('[x] 找不到 feeds/packages/kernel/ovpn-dco/Makefile，feeds 结构变了，需人工确认')
+          if 'OVPN_FIX_APPLIED' in s:
+              print('[i] 已打过补丁，跳过')
+              raise SystemExit(0)
+          block = (
+              '# OVPN_FIX_APPLIED\n'
+              '# OpenWrt 用 M= 方式建模块，backports 顶层 Makefile 的版本宏注入不生效，这里补上\n'
+              'NOSTDINC_FLAGS += -DOVPN_MODULE_VERSION=\'"$(PKG_VERSION)"\'\n'
+              'define Build/Prepare\n'
+              '\t$(call Build/Prepare/Default)\n'
+              "\tsed -i 's|MODULE_VERSION(OVPN_MODULE_VERSION)|MODULE_VERSION(\"$(PKG_VERSION)\")|' "
+              '$(PKG_BUILD_DIR)/drivers/net/ovpn/main.c || true\n'
+              'endef\n\n'
+          )
+          key = '$(eval $(call KernelPackage,ovpn-backports))'
+          if key not in s:
+              sys.exit('[x] Makefile 里没找到 $(eval $(call KernelPackage,ovpn-backports))，结构变了')
+          with open(p, 'w', encoding='utf-8', newline='\n') as f:
+              f.write(s.replace(key, block + key, 1))
+          print('[OK] ovpn-dco 补丁已写入')
+          PY
+          echo "=== 补丁结果（应看到 NOSTDINC_FLAGS 里的 -DOVPN_MODULE_VERSION 与 Build/Prepare 里的 sed）==="
+          grep -n "OVPN_FIX_APPLIED\|OVPN_MODULE_VERSION\|define Build/Prepare" feeds/packages/kernel/ovpn-dco/Makefile
+
       - name: 写入版本号（含编译日期）
         if: ${{ !inputs.check_only }}
         run: |
