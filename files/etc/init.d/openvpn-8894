@@ -1,0 +1,34 @@
+#!/bin/sh /etc/rc.common
+# OpenVPN 独立实例：端口 8894
+# 与 luci-app-openvpn 的 procd 实例互不干扰，这个脚本自己拉一个 --daemon 进程
+# 启动：/etc/init.d/openvpn-8894 start    开机自启靠 /etc/uci-defaults/97-openvpn-8894-enable
+
+START=90
+STOP=10
+
+NAME="openvpn-8894"
+PROG="/usr/sbin/openvpn"
+CONF="/etc/openvpn/openvpn-8894.conf"
+
+start() {
+	[ -x "$PROG" ] || {
+		echo "openvpn 未安装（缺 openvpn-openssl），跳过 $NAME"
+		return 1
+	}
+	[ ! -f "$CONF" ] && {
+		echo "config $CONF not found"
+		return 1
+	}
+	$PROG --daemon "$NAME" --config "$CONF"
+}
+
+stop() {
+	killall "$NAME" 2>/dev/null
+	return 0
+}
+
+restart() {
+	stop
+	sleep 1
+	start
+}
