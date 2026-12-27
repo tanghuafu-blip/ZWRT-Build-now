@@ -1,0 +1,35 @@
+#!/bin/sh
+# 95-remove-openvpn-8894 —— 增量升级后一次性清除历史遗留的 openvpn-8894 自启
+#
+# 为什么光删固件里的文件没用：
+#   1. openvpn 包自带 /lib/upgrade/keep.d/openvpn，内容就是 "/etc/openvpn/"，
+#      于是 /etc/openvpn/openvpn-8894.conf 会被 sysupgrade 保留下来；
+#   2. /etc/config/openvpn 属于 /etc/config，同样被 sysupgrade 保留，
+#      里面若有 config openvpn 'openvpn-8894' 这个 section，
+#      /etc/init.d/openvpn（procd）开机就会把它拉起来。
+#
+# 本脚本只在首次启动（刷完新固件）时执行一次，执行后自身被 boot 删除。
+# 只清理名字或 config 路径里带 8894 的实例，其它 OpenVPN 实例不受影响。
+
+[ -f /etc/config/openvpn ] || exit 0
+
+# 1) 删除 UCI 里的 8894 实例
+for sec in $(uci -q show openvpn | sed -n 's/^openvpn\.\([^.]*\)=openvpn$/\1/p'); do
+	cfg=$(uci -q get "openvpn.${sec}.config")
+	case "${sec} ${cfg}" in
+		*8894*)
+			uci -q delete "openvpn.${sec}"
+			echo "95-remove-openvpn-8894: 已删除实例 ${sec}"
+			;;
+	esac
+done
+uci -q commit openvpn
+
+# 2) 删除残留的配置文件、init 脚本和 rc.d 软链接
+rm -f /etc/openvpn/openvpn-8894.conf
+rm -f /etc/init.d/openvpn-8894
+for f in /etc/rc.d/S??openvpn-8894 /etc/rc.d/K??openvpn-8894; do
+	[ -e "$f" ] && rm -f "$f"
+done
+
+exit 0
